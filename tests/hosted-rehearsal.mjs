@@ -23,10 +23,10 @@ const pgPort=await freePort(),apiPort=await freePort(),port2=await freePort(),tl
 const output=await mkdtemp(join(tmpdir(),'tambola-hosted-')),origin='https://localhost:'+tlsPort;
 const pg=new EmbeddedPostgres({databaseDir:join(output,'pg'),port:pgPort,user:'postgres',password:'test-only',persistent:false,autoRehydrateSymlinks:true,postgresFlags:['-k','','-h','127.0.0.1'],onLog:()=>{},onError:console.error});
 const database=`postgresql://postgres:test-only@127.0.0.1:${pgPort}/tambola`;
-const env={...process.env,HOSTING_MODE:'cloud',HOST_ACCESS_REQUEST_URL:'https://example.com/tambola-hosts?campaign=pilot&source=site',DATABASE_URL:database,PUBLIC_APP_ORIGIN:origin,GOOGLE_CLIENT_ID:'test-google-client',GOOGLE_CLIENT_SECRET:'test-only',HOST_ALLOWED_EMAILS:'alice@example.com,bob@example.com,charlie@example.com',ADMIN_TOKEN:'old-admin-token-must-not-work',GEMINI_API_KEY:'gemini-rehearsal-key',GEMINI_MODEL:'',ELEVENLABS_API_KEY:'elevenlabs-rehearsal-key',COMMENTARY_ELEVEN_VOICE_HI_IN:'voice-hi',COMMENTARY_VOICE_PROFILES:JSON.stringify([{id:'haryanvi',label:'Hindi · Haryanvi',language:'hi',dialect:'haryanvi',voiceId:'voice-haryanvi'}])};
+const env={...process.env,HOSTING_MODE:'cloud',HOST_SIGNUP_MODE:'invite',HOST_ACCESS_REQUEST_URL:'https://example.com/tambola-hosts?campaign=pilot&source=site',DATABASE_URL:database,PUBLIC_APP_ORIGIN:origin,GOOGLE_CLIENT_ID:'test-google-client',GOOGLE_CLIENT_SECRET:'test-only',HOST_ALLOWED_EMAILS:'alice@example.com,bob@example.com,charlie@example.com',ADMIN_TOKEN:'old-admin-token-must-not-work',GEMINI_API_KEY:'gemini-rehearsal-key',GEMINI_MODEL:'',ELEVENLABS_API_KEY:'elevenlabs-rehearsal-key',COMMENTARY_ELEVEN_VOICE_HI_IN:'voice-hi',COMMENTARY_VOICE_PROFILES:JSON.stringify([{id:'haryanvi',label:'Hindi · Haryanvi',language:'hi',dialect:'haryanvi',voiceId:'voice-haryanvi'}])};
 let db,browser,proxy,currentPort=apiPort;const children=[],logs=[];
 const hash=value=>createHash('sha256').update(value).digest('hex');
-async function start(port){const child=spawn(process.execPath,['--import','./tests/fixtures/google-provider.mjs','--import','./tests/fixtures/elevenlabs-provider.mjs','apps/server/dist/main.js'],{cwd:root,env:{...env,PORT:String(port)},stdio:['ignore','pipe','pipe']});children.push(child);child.stdout.on('data',b=>logs.push(String(b)));child.stderr.on('data',b=>logs.push(String(b)));for(let i=0;i<150;i++){if(child.exitCode!==null)throw Error(logs.join('').slice(-3000));try{if((await fetch('http://127.0.0.1:'+port+'/health/ready')).ok)return child;}catch{}await new Promise(r=>setTimeout(r,100));}throw Error('Startup timeout');}
+async function start(port,signup='invite'){const child=spawn(process.execPath,['--import','./tests/fixtures/google-provider.mjs','--import','./tests/fixtures/elevenlabs-provider.mjs','apps/server/dist/main.js'],{cwd:root,env:{...env,HOST_SIGNUP_MODE:signup,PORT:String(port)},stdio:['ignore','pipe','pipe']});children.push(child);child.stdout.on('data',b=>logs.push(String(b)));child.stderr.on('data',b=>logs.push(String(b)));for(let i=0;i<150;i++){if(child.exitCode!==null)throw Error(logs.join('').slice(-3000));try{if((await fetch('http://127.0.0.1:'+port+'/health/ready')).ok)return child;}catch{}await new Promise(r=>setTimeout(r,100));}throw Error('Startup timeout');}
 async function stop(child,signal='SIGTERM'){if(child?.exitCode===null && child.signalCode===null){const done=once(child,'exit');child.kill(signal);await done;}}
 async function rawRequest(path,{method='GET',headers={},body,port=currentPort}={}){
  return new Promise((resolve,reject)=>{const req=httpRequest({host:'127.0.0.1',port,path,method,headers:{host:'localhost:'+tlsPort,...(body===undefined?{}:{'content-length':Buffer.byteLength(body)}),...headers}},res=>{const chunks=[];res.on('data',b=>chunks.push(b));res.on('end',()=>resolve(new Response(Buffer.concat(chunks),{status:res.statusCode,headers:Object.fromEntries(Object.entries(res.headers).map(([k,v])=>[k,Array.isArray(v)?v.join(', '):v]))})));});req.on('error',reject);req.end(body);});
@@ -413,6 +413,35 @@ try{
  assert.equal((await api('/games/'+id,{cookie:renewed})).data.status,'PAUSED');
  await db.query("UPDATE host_sessions SET expires_at=NOW()-INTERVAL '1 second' WHERE token_hash=$1",[hash(renewed.split('=')[1])]);await api('/games',{cookie:renewed,expected:401});
  console.log('PASS overlapping deployments, standby shutdown, hard-crash takeover, graceful recovery and session expiry');
+ {
+ // Exercise signup and rollback on the same database with the signed fake Google provider.
+ const publicPort=await freePort(),publicApp=await start(publicPort,'gmail');currentPort=publicPort;
+ assert.match((await api('/host')).data,/No invitation needed/);
+ await login('person@other.example',{},401);
+ await login('person@gmail.com',{email_verified:false},401);
+ const first=await login('first@gmail.com'),second=await login('second@gmail.com');
+ const invited=await login('alice@example.com');
+ const firstGame=await make(first,'First public party'),secondGame=await make(second,'Second public party');
+ assert.deepEqual((await api('/games',{cookie:first})).data.map(g=>g.id),[firstGame.id]);
+ await api('/games/'+secondGame.id+'/admin/players',{cookie:first,expected:404});
+ await api('/games/'+id,{cookie:invited});
+ const announce='/games/'+firstGame.id+'/commentary/admin';
+ const capabilities=(await api(announce+'/settings',{cookie:first})).data;
+ assert.equal(capabilities.aiAvailable,false);assert.equal(capabilities.voiceAvailable,false);assert.deepEqual(capabilities.voiceProfiles,[]);
+ const preview=(await api(announce+'/preview',{cookie:first,method:'POST',body:sample,expected:201})).data;
+ assert.equal(preview.gemini.status,'no_key');assert.equal(preview.voice.status,'browser');
+ await api(announce+'/preview',{cookie:first,method:'POST',body:{...sample,settings:{language:'hi',voiceProvider:'elevenlabs'}},expected:400});
+ const paired=(await api('/games/'+firstGame.id+'/admin/tv-pair',{cookie:first,method:'POST',expected:201})).data;
+ const connect=await api('/screen/connect',{method:'POST',body:{code:paired.code},expected:201});
+ const publicScreen=connect.r.headers.get('set-cookie').split(';')[0];
+ await api('/games/'+firstGame.id+'/display',{cookie:publicScreen});
+ await api('/games/'+secondGame.id+'/display',{cookie:publicScreen,expected:401});
+ currentPort=apiPort;await stop(publicApp);
+ await api('/games',{cookie:first,expected:401});
+ await api('/games/'+firstGame.id+'/display',{cookie:publicScreen,expected:401});
+ await api('/games',{cookie:invited});
+ console.log('PASS Gmail self-serve signup, isolation, browser-only narration, TV pairing and invite-only rollback');
+ }
  console.log('Hosted rehearsal artifacts:',output);
 }catch(e){console.error(e);console.error(logs.join('').slice(-3500));process.exitCode=1;}
 finally{await browser?.close();proxy?.closeAllConnections();proxy?.close();await Promise.all(children.map(c=>stop(c)));await db?.end();await pg.stop();await writeFile(join(output,'server.log'),logs.join(''));}

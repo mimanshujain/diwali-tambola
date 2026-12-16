@@ -12,6 +12,7 @@ function mockProvider(t, env, fetch){
  return t.mock.method(globalThis,'fetch',fetch);
 }
 const fact={key:'shoutout:5',kind:'SHOUTOUT',name:'Private Player',hits:3,ticketSize:15,latestHit:true,sequence:5};
+const compose=(service,facts,settings,variant)=>service.compose(facts,settings,true,variant);
 const answer=text=>Response.json({candidates:[{finishReason:'STOP',content:{parts:[{thought:true,text:'private thought'},{text}]}}]});
 
 test('commentary rejects adult references under family mode',()=>{
@@ -33,7 +34,7 @@ test('Gemini writes a grounded Hindi reaction without sending player names',asyn
   return answer(reaction);
  });
  const service=new CommentaryService({});
- const line=await service.compose(fact,parseSettings({language:'hi'}));
+ const line=await compose(service,fact,parseSettings({language:'hi'}));
  assert.equal(fetch.mock.callCount(),1);
  assert.deepEqual(line,{text:`Private Player के टिकट पर 15 में से 3 नंबर आ चुके हैं। ${reaction}`,script:'Private Player के टिकट पर 15 में से 3 नंबर आ चुके हैं।',reaction,gemini:{status:'generated',model:'gemini-3.5-flash-lite'}});
 });
@@ -45,18 +46,18 @@ test('Gemini audience settings share the fallback and keep provider safety filte
   body=JSON.parse(options.body);return responses.shift();
  });
  const service=new CommentaryService({}),adult=parseSettings({familyFriendly:false,allowSexualReferences:true});
- const family=await service.compose(fact,parseSettings({innuendoIntensity:3}));
+ const family=await compose(service,fact,parseSettings({innuendoIntensity:3}));
  assert.equal(family.gemini.status,'filtered');assert.equal(family.reaction,null);assert.equal(family.script,family.text);
  assert.equal(body.safetySettings[0].threshold,'BLOCK_LOW_AND_ABOVE');
  assert.doesNotMatch(body.contents[0].parts[0].text,/adults-only audience/);
- const regular=await service.compose(fact,parseSettings({familyFriendly:false,innuendoIntensity:3}));
+ const regular=await compose(service,fact,parseSettings({familyFriendly:false,innuendoIntensity:3}));
  assert.equal(regular.gemini.status,'filtered');assert.match(body.contents[0].parts[0].text,/No sexual references/);
  const bold={...adult,innuendoIntensity:3};
- assert.equal((await service.compose(fact,bold)).reaction,'This is a kiss of luck!');
+ assert.equal((await compose(service,fact,bold)).reaction,'This is a kiss of luck!');
  assert.match(body.contents[0].parts[0].text,/bold, unmistakably suggestive.*never sexualize or tease a person.*non-explicit/);
  assert.equal(body.safetySettings[0].threshold,'BLOCK_MEDIUM_AND_ABOVE');
- assert.equal((await service.compose(fact,bold)).gemini.status,'filtered');
- assert.equal((await service.compose(fact,bold)).gemini.status,'filtered');
+ assert.equal((await compose(service,fact,bold)).gemini.status,'filtered');
+ assert.equal((await compose(service,fact,bold)).gemini.status,'filtered');
 });
 test('Gemini receives distinct directions for each adults-only intensity',async t=>{
  const prompts=[],filters=[];
@@ -68,7 +69,7 @@ test('Gemini receives distinct directions for each adults-only intensity',async 
  const service=new CommentaryService({});
  for(const innuendoIntensity of [1,2,3]){
   const settings=parseSettings({familyFriendly:false,allowSexualReferences:true,innuendoIntensity});
-  assert.equal((await service.compose(fact,settings)).gemini.status,'generated');
+  assert.equal((await compose(service,fact,settings)).gemini.status,'generated');
  }
  assert.match(prompts[0],/subtle wink/);
  assert.match(prompts[1],/cheeky double entendre/);
@@ -85,18 +86,18 @@ test('After Dark rotates prepared, localized punchlines and requires adults-only
  const service=new CommentaryService({});
  const adult={familyFriendly:false,allowSexualReferences:true,innuendoIntensity:4};
  const number={key:'number:1',kind:'NUMBER',number:42,sequence:1};
- const english=await service.compose(number,parseSettings(adult),0);
- const next=await service.compose(number,parseSettings(adult),1);
+ const english=await compose(service,number,parseSettings(adult),0);
+ const next=await compose(service,number,parseSettings(adult),1);
  assert.match(english.script,/42/);
  assert.notEqual(english.reaction,next.reaction);
  assert.deepEqual(english.gemini,{status:'after_dark',model:null});
- const hindi=await service.compose(number,parseSettings({...adult,language:'hi'}),0);
+ const hindi=await compose(service,number,parseSettings({...adult,language:'hi'}),0);
  assert.match(hindi.reaction,/ज़रा धीरे/);
- const haryanvi=await service.compose(number,parseSettings({...adult,language:'hi',voiceProfile:'haryanvi',voiceProvider:'elevenlabs'}),0);
+ const haryanvi=await compose(service,number,parseSettings({...adult,language:'hi',voiceProfile:'haryanvi',voiceProvider:'elevenlabs'}),0);
  assert.match(haryanvi.reaction,/बोल्या/);
  assert.match(haryanvi.script,/इब निकल्या 42/);
  assert.equal(fetch.mock.callCount(),0);
- const family=await service.compose(number,parseSettings({innuendoIntensity:4}),0);
+ const family=await compose(service,number,parseSettings({innuendoIntensity:4}),0);
  assert.equal(family.gemini.status,'generated');
  assert.equal(fetch.mock.callCount(),1);
 });
@@ -118,7 +119,7 @@ test('Gemini errors are actionable without exposing provider response text',asyn
  mockProvider(t,{GEMINI_API_KEY:'test-only-key',GEMINI_MODEL:'gemini-3.5-flash-lite'},async()=>responses.shift());
  const service=new CommentaryService({}),settings=parseSettings({});
  for(const [,status,httpStatus] of cases){
-  const line=await service.compose(fact,settings);
+  const line=await compose(service,fact,settings);
   assert.deepEqual(line.gemini,{status,httpStatus,model:'gemini-3.5-flash-lite'});
   assert.equal(line.reaction,null);assert.ok(!JSON.stringify(line).includes('test-only-key'));
  }
@@ -126,9 +127,9 @@ test('Gemini errors are actionable without exposing provider response text',asyn
 test('Gemini skips network requests for missing key or malformed model ID',async t=>{
  const fetch=mockProvider(t,{GEMINI_API_KEY:undefined,GEMINI_MODEL:'https://example.test/my-key'},async()=>{throw Error('Unexpected fetch');});
  const service=new CommentaryService({}),settings=parseSettings({});
- assert.equal((await service.compose(fact,settings)).gemini.status,'no_key');
+ assert.equal((await compose(service,fact,settings)).gemini.status,'no_key');
  process.env.GEMINI_API_KEY='test-only-key';
- const {gemini}=await service.compose(fact,settings);
+ const {gemini}=await compose(service,fact,settings);
  assert.deepEqual(gemini,{status:'invalid_model',model:null,httpStatus:undefined});
  assert.equal(fetch.mock.callCount(),0);
 });
@@ -137,7 +138,7 @@ test('Gemini timeouts keep the scripted announcement',async t=>{
  mockProvider(t,{GEMINI_API_KEY:'test-only-key',GEMINI_MODEL:undefined},async (url,options)=>{
   options.signal.throwIfAborted();
  });
- const line=await new CommentaryService({}).compose(fact,parseSettings({}));
+ const line=await compose(new CommentaryService({}),fact,parseSettings({}));
  assert.equal(line.gemini.status,'timeout');assert.equal(line.text,line.script);assert.equal(line.reaction,null);
 });
 test('ElevenLabs uses a configured licensed voice and Hindi language',async t=>{
@@ -165,4 +166,12 @@ test('Expressive renders Hindi with a trusted cue and rejects invalid cloud audi
  assert.deepEqual(await render(),{status:'unavailable',model:'eleven_v3'});
  assert.deepEqual(await render(),{status:'rejected',model:'eleven_v3',httpStatus:429});
  assert.equal(fetch.mock.callCount(),3);
+});
+
+test('scripted narration does not call Gemini when paid providers are disabled',async t=>{
+ const fetch=mockProvider(t,{GEMINI_API_KEY:'test-only-key'},async()=>{throw Error('Unexpected fetch');});
+ const line=await new CommentaryService({}).compose(fact,parseSettings({}),false);
+ assert.equal(line.gemini.status,'no_key');
+ assert.equal(line.text,line.script);
+ assert.equal(fetch.mock.callCount(),0);
 });

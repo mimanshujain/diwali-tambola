@@ -1,5 +1,6 @@
 import { renderTicket, earlyFiveAt, practiceCalls, starterPrizes, playerSteps } from './game-guide.js';
 import { sitePalette } from './site-palette.js';
+import { gmailSignupEnabled } from '../hosting/context.js';
 import { renderVideoPreview, videoPreviewCss, videoPreviewJs } from './video-preview.js';
 
 const styles = `
@@ -113,7 +114,7 @@ form.addEventListener('submit',event=>{
 `;
 
 export function renderLaunchPage(): string {
-  const requestLabel = hostRequestUrl() ? 'Request host access' : 'How to host';
+  const requestLabel = gmailSignupEnabled() ? 'Host a game' : hostRequestUrl() ? 'Request host access' : 'How to host';
 
   return publicPage('Host Tambola on your TV','A live Tambola and Housie game for parties. Try a practice round, then invite guests to scan a QR code and play on their phones.',`
   <section class="hero">
@@ -134,11 +135,11 @@ export function renderLaunchPage(): string {
 }
 
 export function renderHostInvitationPage(): string {
-  const request = hostRequestUrl();
-  return publicPage('Host your own Tambola','See what you need to run a Tambola party and request pilot host access.',`
+  const open = gmailSignupEnabled(), request = open ? undefined : hostRequestUrl();
+  return publicPage('Host your own Tambola',open ? 'Sign in with Gmail to host your own Tambola game.' : 'See what you need to run a Tambola party and request pilot host access.',`
   <header class="page-heading"><h1>Host your own Tambola</h1><p class="lead">Run the game from your phone. Guests scan the shared screen to get a ticket.</p></header>
-  <div class="home-grid"><section class="panel stack"><h2>Get host access</h2><p>Hosted games are available by invitation. Sign in with the Google account on your invitation. Tambola stores your account ID, name, and email to manage your games.</p>
-    <div class="actions">${request?`<a class="button" href="${escapeAttribute(request)}">Request host access</a><a href="/admin">Already invited? Sign in</a>`:'<a class="button" href="/admin">Sign in with a host invitation</a><a href="/practice">Try a practice round</a>'}</div>
+  <div class="home-grid"><section class="panel stack"><h2>Get host access</h2><p>${open ? 'Use a Gmail account to host your own game. No invitation needed.' : 'Hosted games are available by invitation. Sign in with the Google account on your invitation.'} Tambola stores your account ID, name, and email to manage your games.</p>
+    <div class="actions">${open?'<a class="button" href="/admin">Host with Gmail</a><a href="/practice">Try a practice round</a>':request?`<a class="button" href="${escapeAttribute(request)}">Request host access</a><a href="/admin">Already invited? Sign in</a>`:'<a class="button" href="/admin">Sign in with a host invitation</a><a href="/practice">Try a practice round</a>'}</div>
   </section><section class="panel stack"><h2>Before the party</h2><ol class="instructions"><li>Set your prizes and how often to call a number.</li><li>Open the board on a TV or laptop and test its sound.</li><li>Send the guest link, then approve each guest as they join.</li></ol><a href="/how-to-play">Share the rules with your guests</a></section></div>`,{cloud:true});
 }
 
