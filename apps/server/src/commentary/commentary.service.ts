@@ -1,6 +1,6 @@
 import { BadRequestException, HttpException, HttpStatus, Injectable, NotFoundException } from '@nestjs/common';
 import { DatabaseService } from '../database/database.service.js';
-import { hostId } from '../hosting/context.js';
+import { allowedEmails, cloudMode, hostId } from '../hosting/context.js';
 import { geminiKey, generateReaction, type GeminiReport } from './gemini-commentary.js';
 import { cloudVoiceConfigured, speechModels, synthesizeCommentarySpeech, type VoiceCue, type VoiceDelivery, type VoiceReport } from './elevenlabs-commentary.js';
 import { afterDarkEnabled, afterDarkPunchline } from './after-dark.js';
@@ -26,7 +26,8 @@ export function parseSettings(input:Record<string,unknown>):CommentarySettings {
  if(c.familyFriendly&&c.allowSexualReferences)throw new BadRequestException('Turn off family friendly mode before enabling adults-only commentary');
  return c as CommentarySettings;
 }
-interface Game extends QueryResultRow {id:string;status:string;emergency_stopped:boolean;next_number_sequence:number;}
+interface Game extends QueryResultRow {id:string;status:string;emergency_stopped:boolean;next_number_sequence:number;owner_email:string|null;}
+const paidProvidersAllowed = (game:Game):boolean => !cloudMode() || Boolean(game.owner_email && allowedEmails().has(game.owner_email.toLowerCase()));
 interface Event extends QueryResultRow {seq:string;game_id:string;event_key:string;kind:'NUMBER'|'WINNER'|'SHOUTOUT';language:'en'|'hi';text:string;status:string;lease_until:Date;audio:Buffer|null;}
 interface Fact {key:string;kind:Event['kind'];number?:number;name?:string;category?:string;hits?:number;ticketSize?:number;latestHit?:boolean;sequence:number;}
 export interface LiveAnnouncement extends QueryResultRow {kind:Event['kind']; at:Date; gemini:TextReport|null; voice:VoiceReport|null;}
@@ -126,20 +127,25 @@ function draftSettings(current:CommentarySettings,changes:unknown):CommentarySet
 export class CommentaryService {
  private readonly previews=new Map<string,{until:number;count:number}>();
  constructor(private readonly db:DatabaseService){}
- private async game(id:string):Promise<Game> {const g=(await this.db.query<Game>('SELECT id,status,emergency_stopped,next_number_sequence FROM games WHERE id=$1',[uuid(id)])).rows[0];if(!g)throw new NotFoundException('Game not found');return g;}
+ private async game(id:string):Promise<Game> {const g=(await this.db.query<Game>('SELECT g.id,g.status,g.emergency_stopped,g.next_number_sequence,h.email AS owner_email FROM games g LEFT JOIN hosts h ON h.id=g.host_id WHERE g.id=$1',[uuid(id)])).rows[0];if(!g)throw new NotFoundException('Game not found');return g;}
  async settings(id:string):Promise<CommentarySettings & {aiAvailable:boolean;voiceAvailable:boolean;licensedVoiceAvailable:boolean}> {
-  await this.game(id);const row=(await this.db.query<Record<string,unknown>&QueryResultRow>(`SELECT enabled,language,tone,shoutout_mode AS "shoutoutMode",calls_every AS "callsEvery",shoutouts_every AS "shoutoutsEvery",announce_winners AS "announceWinners",family_friendly AS "familyFriendly",allow_sexual_references AS "allowSexualReferences",innuendo_intensity AS "innuendoIntensity",accent,voice_provider AS "voiceProvider",voice_style AS "voiceStyle",voice_delivery AS "voiceDelivery",voice_profile AS "voiceProfile" FROM game_commentary_settings WHERE game_id=$1`,[id])).rows[0];
-  const c=parseSettings(row??{});return {...c,aiAvailable:Boolean(geminiKey()),voiceAvailable:cloudVoiceConfigured(c),licensedVoiceAvailable:Boolean(process.env.COMMENTARY_ELEVEN_VOICE_LICENSED)};
+  return this.readSettings(await this.game(id));
+ }
+ private async readSettings(game:Game) {
+  const id=game.id,paid=paidProvidersAllowed(game);const row=(await this.db.query<Record<string,unknown>&QueryResultRow>(`SELECT enabled,language,tone,shoutout_mode AS "shoutoutMode",calls_every AS "callsEvery",shoutouts_every AS "shoutoutsEvery",announce_winners AS "announceWinners",family_friendly AS "familyFriendly",allow_sexual_references AS "allowSexualReferences",innuendo_intensity AS "innuendoIntensity",accent,voice_provider AS "voiceProvider",voice_style AS "voiceStyle",voice_delivery AS "voiceDelivery",voice_profile AS "voiceProfile" FROM game_commentary_settings WHERE game_id=$1`,[id])).rows[0];
+  const c=parseSettings(row??{});
+  if(!paid){c.voiceProvider='browser';c.voiceStyle='standard';c.voiceProfile='';}
+  return {...c,aiAvailable:paid&&Boolean(geminiKey()),voiceAvailable:paid&&cloudVoiceConfigured(c),licensedVoiceAvailable:paid&&Boolean(process.env.COMMENTARY_ELEVEN_VOICE_LICENSED)};
  }
  async adminSettings(id:string){
-  const settings=await this.settings(id);
+  const game=await this.game(id),settings=await this.readSettings(game);
   const latest=(await this.db.query<LiveAnnouncement>(`SELECT kind,created_at AS at,gemini_report AS gemini,voice_report AS voice
    FROM game_commentary_events WHERE game_id=$1 AND status='READY' ORDER BY seq DESC LIMIT 1`,[id])).rows[0];
-  return {...settings,voiceProfiles:voiceProfiles().map(({id,label,language})=>({id,label,language})),lastAnnouncement:latest??null};
+  return {...settings,voiceProfiles:(paidProvidersAllowed(game)?voiceProfiles():[]).map(({id,label,language})=>({id,label,language})),lastAnnouncement:latest??null};
  }
  async update(id:string,body:Record<string,unknown>){
-  const c=draftSettings(await this.settings(id),body);
-  if(c.voiceProvider==='elevenlabs'&&!cloudVoiceConfigured(c))throw new BadRequestException('The selected cloud voice has not been configured by the service owner');
+  const game=await this.game(id),c=draftSettings(await this.readSettings(game),body);
+  if(c.voiceProvider==='elevenlabs'&&(!paidProvidersAllowed(game)||!cloudVoiceConfigured(c)))throw new BadRequestException('The selected cloud voice has not been configured by the service owner');
   await this.db.query(`INSERT INTO game_commentary_settings(game_id,enabled,language,tone,calls_every,shoutouts_every,shoutout_mode,announce_winners,family_friendly,allow_sexual_references,accent,voice_provider,voice_style,innuendo_intensity,voice_delivery,voice_profile)
    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
    ON CONFLICT(game_id) DO UPDATE SET enabled=$2,language=$3,tone=$4,calls_every=$5,shoutouts_every=$6,shoutout_mode=$7,announce_winners=$8,family_friendly=$9,allow_sexual_references=$10,accent=$11,voice_provider=$12,voice_style=$13,innuendo_intensity=$14,voice_delivery=$15,voice_profile=$16,updated_at=NOW()`,
@@ -149,10 +155,12 @@ export class CommentaryService {
 
  /** The host can audition draft settings with fictional facts before saving. */
  async preview(id:string,body:Record<string,unknown>){
-  const settings=draftSettings(await this.settings(id),body.settings===undefined?{}:body.settings);
+  const game=await this.game(id),paid=paidProvidersAllowed(game);
+  const settings=draftSettings(await this.readSettings(game),body.settings===undefined?{}:body.settings);
+  if(!paid&&settings.voiceProvider==='elevenlabs')throw new BadRequestException('Cloud speech is available only to invited hosts');
   const fact=sampleFact(body.scenario,body.number,settings);
   const previewIndex=this.reservePreview();
-  const line=await this.compose(fact,settings,previewIndex);
+  const line=await this.compose(fact,settings,paid,previewIndex);
   const {audio,...voice}=await synthesizeCommentarySpeech(line.text,settings,voiceCue(fact,settings.tone),'preview');
   return {...line,voice:{...voice,audio:audio?.toString('base64')??null}};
  }
@@ -171,11 +179,11 @@ export class CommentaryService {
  }
  /** TV poll. At most one provider job is started per poll and game; every event is unique and durable. */
  async poll(id:string,afterRaw:unknown):Promise<{settings:CommentarySettings;halted:boolean;events:{seq:number;kind:string;text:string;audio:boolean;afterDark:boolean}[]}> {
-  const game=await this.game(id),settings=await this.settings(id),after=Number(afterRaw??0);
+  const game=await this.game(id),settings=await this.readSettings(game),after=Number(afterRaw??0);
   if(!Number.isSafeInteger(after)||after<0)throw new BadRequestException('Invalid cursor');
   if(settings.enabled&&game.status!=='CREATED'&&!game.emergency_stopped) {
    const fact=await this.chooseFact(id,game,settings);
-   if(fact){const claimed=await this.claim(id,fact,settings);if(claimed)void this.produce(id,claimed,fact,settings).catch(e=>console.warn('Commentary generation failed',e instanceof Error?e.message:'unknown error'));}
+   if(fact){const claimed=await this.claim(id,fact,settings);if(claimed)void this.produce(id,claimed,fact,settings,paidProvidersAllowed(game)).catch(e=>console.warn('Commentary generation failed',e instanceof Error?e.message:'unknown error'));}
   }
   const rows=(await this.db.query<Event & {has_audio:boolean;after_dark:boolean}>(`SELECT seq,kind,text,audio IS NOT NULL AS has_audio,
    (gemini_report->>'status') IS NOT DISTINCT FROM 'after_dark' AS after_dark
@@ -209,18 +217,19 @@ export class CommentaryService {
    const insert=await client.query<Event>(`INSERT INTO game_commentary_events(game_id,event_key,kind,language) VALUES($1,$2,$3,$4) ON CONFLICT(game_id,event_key) DO UPDATE SET status='PROCESSING',lease_until=NOW()+INTERVAL '30 seconds' WHERE game_commentary_events.status='PROCESSING' AND game_commentary_events.lease_until<NOW() RETURNING *`,[id,f.key,f.kind,c.language]);return insert.rows[0]??null;
   });
  }
- private async produce(id:string,event:Event,f:Fact,c:CommentarySettings):Promise<void>{
-  const line=await this.compose(f,c,Number(event.seq));
+ private async produce(id:string,event:Event,f:Fact,c:CommentarySettings,paid:boolean):Promise<void>{
+  const line=await this.compose(f,c,paid,Number(event.seq));
   const {audio,...voice}=await synthesizeCommentarySpeech(line.text,c,voiceCue(f,c.tone));
   if(line.gemini.status!=='generated'&&line.gemini.status!=='no_key'&&line.gemini.status!=='after_dark')console.warn('Commentary Gemini fallback',line.gemini);
   if(c.voiceProvider==='elevenlabs'&&voice.status!=='generated')console.warn('Commentary cloud voice fallback',voice);
   await this.db.query("UPDATE game_commentary_events SET status='READY',text=$3,audio=$4,gemini_report=$5,voice_report=$6 WHERE game_id=$1 AND seq=$2 AND status='PROCESSING'",[id,event.seq,line.text,audio??null,line.gemini,voice]);
  }
- private async compose(f:Fact,c:CommentarySettings,variant=f.sequence):Promise<{text:string;script:string;reaction:string|null;gemini:TextReport}>{
+ private async compose(f:Fact,c:CommentarySettings,paid:boolean,variant=f.sequence):Promise<{text:string;script:string;reaction:string|null;gemini:TextReport}>{
   if(afterDarkEnabled(c)){
    const script=scriptedLine(f,c,true),reaction=afterDarkPunchline(c,f.kind,variant);
    return {text:script+' '+reaction,script,reaction,gemini:{status:'after_dark',model:null}};
   }
+  if(!paid){const script=scriptedLine(f,c,false);return {text:script,script,reaction:null,gemini:{status:'no_key',model:null}};}
   const {report, reaction}=await generateReaction({event:f.kind,number:f.number,calledOnTicket:f.hits,ticketSize:f.ticketSize,latestCallMatched:f.latestHit,callIndex:f.sequence},c);
   const script=scriptedLine(f,c,reaction!==null);
   return {text:reaction?script+' '+reaction:script,script,reaction,gemini:report};

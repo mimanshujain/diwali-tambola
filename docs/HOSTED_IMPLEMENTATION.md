@@ -1,16 +1,16 @@
 # Hosted Tambola implementation and environment guide
 
-[PR #14](https://github.com/mimanshujain/diwali-tambola/pull/14) lets invited organizers run their own games on one shared HTTPS website. The app and database run on Render. Each organizer signs in with Google and manages their games from `/admin`. Guests join with a game code and their name. A TV connects to one game through a pairing code or QR link.
+[PR #14](https://github.com/mimanshujain/diwali-tambola/pull/14) lets organizers run their own games on one shared HTTPS website. The app and database run on Render. Each organizer signs in with Google and manages their games from `/admin`. Guests join with a game code and their name. A TV connects to one game through a pairing code or QR link.
 
 | Setup | How the host signs in | Where to configure it |
 | --- | --- | --- |
 | Raspberry Pi on your network | `ADMIN_TOKEN` on the Pi's `/admin` page | The Pi's private `.env` and `compose.yaml`. LAN mode is the default. |
 | Raspberry Pi with a public guest link | Same admin key on the private network | The Pi's `.env`, plus `compose.public.yaml` for the guest gateway and Cloudflare Tunnel. |
-| Shared website on Render | An invited Google account | `render.yaml` and the Render web service's **Environment** settings. |
+| Shared website on Render | A verified Gmail account in Gmail signup mode, or an invited Google account | `render.yaml` and the Render web service's **Environment** settings. |
 
 ## What happens when you host a game
 
-1. **The service owner invites a host.** Add the host's Google email to `HOST_ALLOWED_EMAILS`. When the OAuth app uses Google's Testing audience, also add the account as a test user in Google Cloud. The host opens `/admin`, chooses **Continue with Google**, and signs in with the invited account. Tambola verifies the Google identity and issues its own seven-day session cookie.
+1. **A host signs in.** With `HOST_SIGNUP_MODE=gmail`, any verified Gmail account can host without an invitation. Invited Google accounts in `HOST_ALLOWED_EMAILS` still work. The host opens `/admin`, chooses **Continue with Google**, and signs in. Tambola verifies the Google identity and issues its own seven-day session cookie.
 2. **The host creates a game.** Tambola saves the host's ID on the game and checks ownership when someone requests its console, tickets, claims or controls. Each host has a separate game list. The pilot allows five unfinished games and 100 saved games per host, plus 200 registrations per game.
 3. **Guests join.** Share the game link `/g/ABC234` or have guests enter the six-character game code on the homepage. Guests register with their name and get private access to their ticket. Their public game view omits the roster and other players' identities.
 4. **The host pairs a TV.** In **TV display & guest access → Pair a TV**, generate a code. On the TV, open `/screen` and enter it, or open the QR pairing link on the display device. The one-use code expires after ten minutes. The TV then opens `/tv/ABC234` with a read-only session for that game lasting up to 24 hours. The host can revoke paired displays from the console.
@@ -37,7 +37,8 @@ These five variables select and configure cloud mode. Set them on the Render **w
 | `PUBLIC_APP_ORIGIN` | Sets the public address for guest links, TV pairing, same-origin checks and the Google callback. | Enter the site's HTTPS origin, such as `https://tambola-example.onrender.com`. Use the hostname without a path, query or fragment. |
 | `GOOGLE_CLIENT_ID` | Identifies the Google OAuth web application and the intended audience of Google's ID token. | Copy the **Client ID** from a **Web application** OAuth client in Google Cloud Console. |
 | `GOOGLE_CLIENT_SECRET` | Authenticates the server when it exchanges Google's authorization code for tokens. | Copy the matching **Client secret** from the same OAuth client. Store it in Render. |
-| `HOST_ALLOWED_EMAILS` | Defines which verified Google accounts may host. | Enter comma-separated email addresses, such as `host1@example.com,host2@example.com`. The server trims spaces and compares addresses case-insensitively. |
+| `HOST_SIGNUP_MODE` | `invite` (default) or `gmail`. | Enable `gmail` on Render for self-serve hosting. Switch back to `invite` to stop self-serve access. |
+| `HOST_ALLOWED_EMAILS` | Lists invited hosts and keeps paid AI/speech available to those hosts only. | Enter comma-separated email addresses, such as `host1@example.com,host2@example.com`. The server trims spaces and compares addresses case-insensitively. |
 
 `DATABASE_URL` already existed. Compose constructs it using the Pi's `POSTGRES_*` settings. Render's Blueprint instead obtains it from the managed database's internal connection string. The Blueprint also sets the existing `NODE_ENV` to `production`.
 
@@ -55,12 +56,18 @@ In Google Cloud Console, register the full callback URL as an **Authorized redir
 | --- | --- |
 | The app asks for an admin key | Verify that the deployed code includes PR #14 and the Render web service has `HOSTING_MODE=cloud`. |
 | Google reports a redirect URI mismatch | Compare the Google OAuth redirect URI with `PUBLIC_APP_ORIGIN` plus `/auth/callback`. |
-| An invited Google account cannot sign in | Check the email in the Render allowlist and Google's test-user list if the OAuth app is in Testing. Check that the client ID and secret come from the same OAuth client. |
+| An invited Google account cannot sign in | Check the Render signup mode or allowlist. The Google app needs an External audience for consumer Gmail. [Google exempts basic identity scopes from the Testing test-user list](https://developers.google.com/identity/protocols/oauth2/production-readiness/overview#google_oauth_platform_behavior_comparison). Check that the client ID and secret come from the same OAuth client. |
 | The TV redirects to `/screen` | Pair it from the game's host console. Generate a new code if the previous one was used, expired or revoked. |
 
 For deployment steps, backups and a real sign-in rehearsal, see the [hosted pilot runbook](HOSTED_PILOT.md).
 
-## Invite the first hosts
+## Roll out and verify Gmail signup
+
+- Set `HOST_SIGNUP_MODE=gmail` on the Render web service and deploy the release. Keep the invited host list. No Pi or guest account changes are needed.
+- Sign in with two Gmail accounts that are not on the Tambola invite list. Verify that each can create its own game, cannot see or manage the other’s game, and can pair a TV to its own game. Confirm an invited host still signs in. New Gmail hosts use scripted narration and browser voice, not the owner’s paid Gemini or ElevenLabs keys.
+- To close signup and suspend access for uninvited accounts, set `HOST_SIGNUP_MODE=invite` and redeploy. This preserves data and also rejects existing host and TV sessions for uninvited accounts.
+
+## Invite the first hosts (invite mode)
 
 - Share the hosted homepage to let prospective hosts try the practice round. Share a game’s guest link to take players directly to the join screen.
 - On the Render web service, set `HOST_ACCESS_REQUEST_URL` to the HTTPS URL of your host request form. The homepage will display **Request host access**, and the hosting page will link to that form. Ask for the Google email the organizer plans to use. Review each request before adding the address to the existing invitation list.

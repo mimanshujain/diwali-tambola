@@ -23,10 +23,19 @@ export function allowedEmails(): Set<string> {
   return new Set((process.env.HOST_ALLOWED_EMAILS ?? '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean));
 }
 
+export const gmailSignupEnabled = (): boolean => cloudMode() && process.env.HOST_SIGNUP_MODE === 'gmail';
+
+export function canHost(email: string): boolean {
+  const address = email.toLowerCase();
+  return allowedEmails().has(address) ||
+    (gmailSignupEnabled() && /^[^\s@]+@(?:gmail\.com|googlemail\.com)$/.test(address));
+}
+
 export function validateHosting(): void {
   if (!['lan', 'cloud'].includes(process.env.HOSTING_MODE ?? 'lan')) throw new Error('Invalid HOSTING_MODE');
   if (!cloudMode()) return;
   cloudOrigin();
+  if (!['invite', 'gmail'].includes(process.env.HOST_SIGNUP_MODE ?? 'invite')) throw new Error('Invalid HOST_SIGNUP_MODE');
   for (const key of ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'HOST_ALLOWED_EMAILS']) {
     if (!process.env[key]?.trim()) throw new Error(`${key} is required in cloud mode`);
   }

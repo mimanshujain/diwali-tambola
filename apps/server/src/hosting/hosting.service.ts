@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { OAuth2Client, CodeChallengeMethod } from 'google-auth-library';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { DatabaseService } from '../database/database.service.js';
-import { allowedEmails, cloudMode, cloudOrigin, hostContext, type HostIdentity } from './context.js';
+import { canHost, cloudMode, cloudOrigin, gmailSignupEnabled, hostContext, type HostIdentity } from './context.js';
 import { accessPolicy } from './access-policy.js';
 
 export const digest = (value: string): string => createHash('sha256').update(value).digest('hex');
@@ -48,8 +48,8 @@ export class HostingService {
     const {tokens} = await client.getToken({code,codeVerifier:attempt.verifier});
     if (!tokens.id_token) throw new UnauthorizedException('Unable to verify Google account');
     const identity = (await client.verifyIdToken({idToken:tokens.id_token,audience:process.env.GOOGLE_CLIENT_ID})).getPayload();
-    if (!identity || identity.nonce !== attempt.nonce || identity.email_verified !== true || !identity.email || !allowedEmails().has(identity.email.toLowerCase())) {
-      throw new ForbiddenException('This host account has not been invited. Contact the organizer of this service.');
+    if (!identity || identity.nonce !== attempt.nonce || identity.email_verified !== true || !identity.email || !canHost(identity.email)) {
+      throw new ForbiddenException(gmailSignupEnabled() ? 'Sign in with a verified Gmail account or an invited Google account.' : 'This host account has not been invited. Contact the organizer of this service.');
     }
     const email = identity.email.toLowerCase(), name = (identity.name ?? identity.email).slice(0,150);
     const token = secret();
@@ -134,7 +134,7 @@ export class HostingService {
       const token = cookie(req,SESSION);
       const host = token ? (await this.db.query<HostIdentity>(`SELECT h.id,h.email,h.name FROM hosts h JOIN host_sessions s ON s.host_id=h.id
         WHERE s.token_hash=$1 AND s.expires_at>NOW()`,[digest(token)])).rows[0] : undefined;
-      const identity = host && allowedEmails().has(host.email.toLowerCase()) ? host : undefined;
+      const identity = host && canHost(host.email) ? host : undefined;
       let gameId = policy.game;
       if (policy.reference) {
         const found = (await this.db.query<{id:string}>('SELECT id FROM games WHERE id::text=$1 OR join_code=$2',[policy.reference,policy.reference.toUpperCase()])).rows[0];
@@ -144,10 +144,10 @@ export class HostingService {
       if (gameId) {
         const owned = identity && (await this.db.query('SELECT 1 FROM games WHERE id=$1 AND host_id=$2',[gameId,identity.id])).rowCount;
         if (!owned) {
-          const screen = policy.kind==='screen' && cookie(req,SCREEN) && (await this.db.query(`SELECT 1 FROM display_access d JOIN games g ON g.id=d.game_id JOIN hosts h ON h.id=g.host_id
-            WHERE d.token_hash=$1 AND d.game_id=$2 AND d.kind='SESSION' AND d.expires_at>NOW() AND lower(h.email)=ANY($3::text[])`,
-            [digest(cookie(req,SCREEN)),gameId,[...allowedEmails()]])).rowCount;
-          if (screen) {next();return;}
+          const screen = policy.kind==='screen' && cookie(req,SCREEN) && (await this.db.query<{email:string}>(`SELECT h.email FROM display_access d JOIN games g ON g.id=d.game_id JOIN hosts h ON h.id=g.host_id
+            WHERE d.token_hash=$1 AND d.game_id=$2 AND d.kind='SESSION' AND d.expires_at>NOW()`,
+            [digest(cookie(req,SCREEN)),gameId])).rows[0];
+          if (screen && canHost(screen.email)) {next();return;}
           if (method==='GET' && /^\/tv\/[^/]+$/.test(path)) {res.writeHead(302,{Location:'/screen'});res.end();return;}
           if(identity)throw new NotFoundException('Game not found');
           if(method==='GET' && /^\/admin\/[^/]+$/.test(path)){res.writeHead(302,{Location:'/auth/login'});res.end();return;}
